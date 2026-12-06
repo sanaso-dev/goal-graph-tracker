@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/bin/pytest)",
+      "Bash(.venv/bin/pytest *)",
+      "Bash(.venv/bin/ruff check *)",
+      "Bash(.venv/bin/ruff format *)",
+      "Bash(.venv/bin/mypy *)",
+      "Bash(uv sync --frozen)",
+      "Bash(docker compose up -d --wait)",
+      "Bash(docker compose down)",
+      "Bash(gh issue create *)",
+      "Bash(gh issue edit *)",
+      "Bash(gh issue comment *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr edit *)",
+      "Bash(gh pr merge * --merge)",
+      "Bash(gh pr merge --merge *)"
+    ],
+    "deny": [
+      "Read(./.env.local)",
+      "Read(./.env.*.local)"
+    ]
+  }
+}

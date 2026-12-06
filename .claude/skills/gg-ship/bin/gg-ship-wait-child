@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""herdr の子 Session を、旗振り役が起きるべきときまで待つ。
+
+使い方: gg-ship-wait-child GOAL-012 goal-012 [--after-event-id ID] [--interval 秒] [--stall-after 秒]
+
+次のどれかが起きたら 1 行の JSON を出して終わる（exit 0）。
+- assignment watermark より新しい final result:
+  data.ship.outcome = verified / blocked / failed → {"event": "result", ...}
+- 子 Session が入力待ち（herdr の blocked）になった: {"event": "blocked", ...}
+  始めたときに blocked なら、一度抜けて再び blocked になるまで戻らない
+  （入力待ちを伝えた後に張り直すため）
+- 子 Session の agent が無くなった: {"event": "gone", ...}
+- result が無いまま idle（herdr の idle / done）が --stall-after 秒（既定 180）続いた:
+  {"event": "stalled", ...}
+  文章で質問して turn を終えた、result を書き忘れた、
+  確認の画面が idle と判定された、などに気づくため
+
+--after-event-id には割り当て時の最新 result Event ID（無ければ 0）を渡す。
+張り直すときも同じ値を使う。
+省略時だけ従来どおり起動時の最新 result を基準にする。partial result は完了と扱わない。
+
+短い idle では戻らない。subagent が終わってから子 Session が動き出すまでの間など、子 Session は
+作業の途中でも一瞬 idle になる。herdr agent wait のように idle で戻ると、
+旗振り役が何度も起こされる。
+herdr は Claude が「Waiting for N background agents to finish」を出している間は
+working と判定する。
+gg は同じ directory の bin/gg を、herdr は PATH のものを使う。標準ライブラリだけを使う。
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+GG = Path(__file__).resolve().parent / "gg"
+
+
+def result_events(goal_id: str) -> list[dict[str, Any]] | None:
+    out = subprocess.run(
+        [str(GG), "log", "list", goal_id, "--type", "result"],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        sys.stderr.write(f"gg log list failed: {out.stdout or out.stderr}\n")
+        return None
+    events: list[dict[str, Any]] = json.loads(out.stdout)["events"]
+    return events
+
+
+def agent_status(agent: str) -> str | None:
+    """agent の状態を返す。agent が無ければ "gone"、herdr に聞けなければ None。"""
+    out = subprocess.run(["herdr", "agent", "get", agent], capture_output=True, text=True)
+    if out.returncode != 0:
+        if "agent_not_found" in out.stderr or "agent_not_found" in out.stdout:
+            return "gone"
+        sys.stderr.write(f"herdr agent get failed: {out.stderr or out.stdout}\n")
+        return None
+    status: str = json.loads(out.stdout)["result"]["agent"]["agent_status"]
+    return status
+
+
+def outcome(event: dict[str, Any]) -> str | None:
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    ship = data.get("ship")
+    if not isinstance(ship, dict):
+        return None
+    value = ship.get("outcome")
+    return value if isinstance(value, str) and value in ("verified", "blocked", "failed") else None
+
+
+def nonnegative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer") from None
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return parsed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("goal_id")
+    parser.add_argument("agent")
+    parser.add_argument("--after-event-id", type=nonnegative_int)
+    parser.add_argument("--interval", type=float, default=20.0)
+    parser.add_argument("--stall-after", type=float, default=180.0)
+    args = parser.parse_args()
+
+    baseline = args.after_event_id
+    if baseline is None:
+        baseline_events = result_events(args.goal_id) or []
+        baseline = max((e["id"] for e in baseline_events), default=0)
+    previous: str | None = None
+    idle_since: float | None = None
+    while True:
+        events = result_events(args.goal_id)
+        new = [e for e in events or [] if e["id"] > baseline and outcome(e) is not None]
+        if new:
+            latest = max(new, key=lambda e: e["id"])
+            print(
+                json.dumps(
+                    {
+                        "event": "result",
+                        "goal_id": args.goal_id,
+                        "result_event_id": latest["id"],
+                        "outcome": outcome(latest),
+                    }
+                )
+            )
+            return 0
+        status = agent_status(args.agent)
+        if status == "gone":
+            print(json.dumps({"event": "gone", "goal_id": args.goal_id, "agent": args.agent}))
+            return 0
+        if status == "blocked" and previous is not None and previous != "blocked":
+            print(json.dumps({"event": "blocked", "goal_id": args.goal_id, "agent": args.agent}))
+            return 0
+        if status in ("idle", "done"):
+            now = time.monotonic()
+            idle_since = now if idle_since is None else idle_since
+            if now - idle_since >= args.stall_after:
+                print(
+                    json.dumps(
+                        {
+                            "event": "stalled",
+                            "goal_id": args.goal_id,
+                            "agent": args.agent,
+                            "idle_seconds": round(now - idle_since, 1),
+                        }
+                    )
+                )
+                return 0
+        elif status is not None:
+            idle_since = None
+        if status is not None:
+            previous = status
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

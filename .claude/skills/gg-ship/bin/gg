@@ -1,0 +1,11 @@
+#!/bin/sh
+# gg CLI エントリーポイント。本体は src/goalgraph/ にあり、このリポジトリの .venv で実行する。
+# skill directory を symlink で他の場所へ公開しても、実体のパスからリポジトリを解決する。
+# 接続先を決める env ファイル（.env.local、.env.<database>.local）はこのリポジトリに置き、
+# 読み込みは Python 側（goalgraph.connection）が行う。ここでは場所を GG_TOOL_ROOT で渡すだけ
+# （既存の GG_TOOL_ROOT は使わない。別のリポジトリの env ファイルを読まないため）。
+set -eu
+self=$(realpath "$0")
+repo=$(cd "$(dirname "$self")/../../../.." && pwd)
+export GG_TOOL_ROOT="$repo"
+exec "$repo/.venv/bin/gg" "$@"

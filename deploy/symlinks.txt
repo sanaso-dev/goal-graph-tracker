@@ -1,0 +1,10 @@
+# /gg-ship と /gg-view のインストールで張る symlink の一覧（正本）。手順は docs/deployment.md の「インストール」。
+# 1 行に「リポジトリ相対の source」と「$HOME 相対の target」を空白で区切って書く。空行と # で始まる行は読み飛ばす。
+# パスに空白を含めない。helper を足したらここに 1 行足す。手順の docs と外部のセットアップ script はこの一覧を読み、行を写さない。
+.claude/skills/gg-ship                      .claude/skills/gg-ship
+.claude/skills/gg-ship/bin/gg               .local/bin/gg
+.claude/skills/gg-ship/bin/gg-ship-wait-child  .local/bin/gg-ship-wait-child
+.claude/skills/gg-ship/bin/gg-ship-pin-lead    .local/bin/gg-ship-pin-lead
+.claude/skills/gg-ship/bin/gg-ship-cycle-lead  .local/bin/gg-ship-cycle-lead
+.claude/skills/gg-view                   .claude/skills/gg-view
+.claude/skills/gg-view/bin/gg-view       .local/bin/gg-view

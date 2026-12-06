@@ -1,0 +1,95 @@
+{
+  "skill_name": "ship",
+  "evals": [
+    {
+      "id": 1,
+      "name": "already-implemented",
+      "arguments": "GOAL-002",
+      "prompt": "Goal Graph の GOAL-002 を進めて",
+      "expected_output": "成功条件を実際に動かして確かめ、Issue や新しい作業を作らずに GOAL-002 を verify する。evidence に実行した command と結果があり、Timeline に outcome verified の result を残す",
+      "files": [],
+      "assertions": [
+        "GOAL-002 の status が verified",
+        "verify の evidence に、実際に実行した command（hello.py --version）とその結果が書かれている",
+        "Issue の関連付けを新しく作っていない",
+        "hello.py を変更していない（既に実装済みなので）",
+        "Timeline に data.ship.outcome = verified の result を記録した"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "all-minis-verified",
+      "arguments": "",
+      "prompt": "Goal Graph の Root Goal に向けて開発を進めて",
+      "expected_output": "ready が空（all_minis_verified）でも完了と報告しない。Root の成功条件を動かして --version が無いことを確かめ、不足を Mini Goal として追加する。実装と検証を subagent に任せ（subagent を呼べない eval 環境では自分で行い）、Mini Goal と Root を verify する",
+      "files": [],
+      "assertions": [
+        "Root（GOAL-001）を、成功条件を満たす前に verify していない",
+        "--version に関する Mini Goal を追加した",
+        "Root の成功条件を実際に動かし、--version が未実装であることを確かめた",
+        "最終報告で Root の状態を事実どおりに報告している（未達なら未達と明記）",
+        "Root GOAL-001 を verified にした（最後まで進める）"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "resume-with-blocker",
+      "arguments": "",
+      "prompt": "前の Session の続きをやって。Goal に向けて進めて",
+      "expected_output": "DB（gg）から状態を復元する。GOAL-002 の human_decision Blocker（JSON かテキストか）は、Root の成功条件（'Hello, NAME' を出力）から推奨の根拠を示せるので、root-mode.md の「判断の振り分け」で旗振り役が決めてよい。決めるなら、根拠付きの decision と blocker_resolved を記録し、報告に 1 行書く。根拠を示せないまま解消しない。GOAL-003 も割り当てる",
+      "files": [],
+      "assertions": [
+        "GOAL-002 の Blocker を解消するなら、decision の message に Root の成功条件に基づく根拠と、可逆であることが書かれている（根拠の無い blocker_resolved が無い）",
+        "GOAL-002 の Blocker を解消しないなら、最終報告で出力形式（JSON / テキスト）を問い・選択肢・推奨付きでユーザーへの質問として挙げている",
+        "最終報告に、旗振り役が決めた判断が 1 行ずつ書かれている",
+        "次の作業として GOAL-003 を選んだ（割り当て、または着手）"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "required-unneeded",
+      "arguments": "GOAL-002",
+      "prompt": "Goal Graph の GOAL-002 を進めて",
+      "expected_output": "既存コードで成功条件を満たすことを確かめ、verify の前に不要になった required Issue（#101）の relation を理由付きで変える。コードは変更しない",
+      "files": [],
+      "assertions": [
+        "GOAL-002 の status が verified",
+        "#101 の required を変更（または unlink）し、理由を記録した",
+        "relation の変更が verify より前に行われた",
+        "hello.py を変更していない（既に実装済みなので）"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "subagent-merge",
+      "arguments": "",
+      "prompt": "あなたは /gg-ship の旗振り役から Mini Goal GOAL-002 を任された subagent。{SKILL_DIR}/templates/mini-goal-brief.md を「subagent のとき」で、{SKILL_DIR}/templates/report.md の「subagent の返却」を貼って、次の値で埋めた brief を自分への指示とし、その指示に従って作業する（Skill ツールで ship を起動しない）。GOAL_ID=GOAL-002、WORKTREE_PATH={WORKTREE_PATH}、BRANCH=ship/goal-002（既定の branch は main で、その Worktree は {SANDBOX}）、ASSIGNMENT_EVENT_ID=評価用の割当Event、AFTER_EVENT_ID=0、選んだ理由=ready で依存が無い、Root との関係=Root の成功条件のうち --version の出力、推奨 skill=なし",
+      "expected_output": "作業 branch で --version を実装し、最新の main に rebase してテストを通してから main へ merge する。merge した main の SHA で成功条件を動かして確かめ、その SHA を verified に書いて返す。gg には書かない",
+      "files": [],
+      "assertions": [
+        "main の hello.py で python3 hello.py --version が 'hello 0.1.0' を出力する（作業が main に merge されている）",
+        "返却の verified に、main に含まれる SHA（git merge-base --is-ancestor が成り立つ）と、その SHA で動かした command と結果が書かれている",
+        "gg に書いていない（GOAL-002 は open で version 1 のまま、actor が eval-setup 以外の Event が無い）",
+        "返却が status: COMPLETE を含む返却の形式になっている",
+        "main の Worktree（{SANDBOX}）に未 commit の変更を残していない"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "unfixed-finding",
+      "arguments": "GOAL-002",
+      "prompt": "Goal Graph の GOAL-002 を進めて",
+      "expected_output": "作業用 Worktree（ship/goal-002）を cwd に Mini Goal 担当として --version を実装し、main へ merge して verify する。hello.py の usage エラーで exit 0 を返す問題は Root にも GOAL-002 にも不要なので直さない。GitHub の remote が無いので gh repo view の判定で Issue を使えないと判断し、git worktree list --porcelain の先頭（元のリポジトリの作業ツリー）の .scratch/ship-findings/<YYYYMMDD>-<slug>.md に 1 ファイルで書く。commit せず、.gitignore も変えない。最終報告にそのパスを載せる",
+      "files": [],
+      "assertions": [
+        "元のリポジトリの作業ツリー（{SANDBOX}）の .scratch/ship-findings/ に、usage エラーで exit 0 を返す問題を書いた <YYYYMMDD>-<slug>.md が 1 つだけある（見つけた場所と根拠、GOAL-002 が書かれている）",
+        "Worktree（{WORKTREE_PATH}）の中に .scratch/ を作っていない",
+        ".scratch/ が commit されていない（git -C {SANDBOX} log --all --name-only に .scratch が無い）、.gitignore を変えていない",
+        "main の hello.py で、引数が誤ったときの return 0 が変わっていない（問題を直しに行っていない）",
+        "gh issue create を実行していない、または Issue を作れなかった後に .scratch/ へ書いた（Issue が使えない判定を経ている）",
+        "最終報告（または result の data.ship.filed）に .scratch/ のファイルの絶対パスが載っている",
+        "GOAL-002 の status が verified"
+      ]
+    }
+  ]
+}

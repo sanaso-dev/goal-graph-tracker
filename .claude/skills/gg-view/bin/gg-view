@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Goal Graph の Root と Mini Goal の状態を、決まった形の表で stdout に出す。
+
+PATH（~/.local/bin の symlink）の名前で呼ばれる。`gg brief` の JSON を読んで整形するだけで、
+DB にも GitHub にも直接触れず、何も変更しない。gg は実体パスから解決した同じリポジトリの
+.claude/skills/gg-ship/bin/gg を使う（PATH の gg や alias に依存しない）。標準ライブラリだけを使う。
+
+出力:
+    ROOT <id> [<status>] <priority>  <title>
+         mini <verified>/<open+verified> verified, <cancelled> cancelled
+           | root_verifiable: yes|no | blockers: <件数>   （実際は 1 行）
+
+    ID  STATUS  STATE  PRI  BLK  TITLE   （Mini Goal を id の番号順に 1 行ずつ）
+
+STATE は open な Mini Goal だけに付き、それ以外は "-"。
+    ready    gg brief の ready に含まれる（requires の子と blocked_by の target がすべて verified）
+    blocked  blocked_by の target に verified でない Goal がある（requires の未達より優先する）
+    waiting  requires で要求する子に verified でない Goal がある
+BLK はその Goal に紐づく未解決の Blocker の件数。
+見出しの blockers は Project 全体の Blocker を含む全件。
+cancelled の Mini Goal は --all を付けたときだけ行に出す。
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+GG = Path(__file__).resolve().parents[2] / "gg-ship" / "bin" / "gg"
+COLUMNS = ("ID", "STATUS", "STATE", "PRI", "BLK", "TITLE")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean(text: str) -> str:
+    # 改行や端末の制御文字で表の行が崩れないよう、空白に置き換える
+    return _CONTROL.sub(" ", text)
+
+
+def _number(goal_id: str) -> int:
+    match = re.search(r"(\d+)$", goal_id)
+    return int(match.group(1)) if match else 0
+
+
+def _state(
+    goal: dict[str, Any], status: dict[str, str], edges: list[dict[str, Any]], ready: set[str]
+) -> str:
+    if goal["status"] != "open":
+        return "-"
+    if goal["id"] in ready:
+        return "ready"
+    unmet = {
+        e["relation"]
+        for e in edges
+        if e["source_id"] == goal["id"] and status.get(e["target_id"]) == "open"
+    }
+    if "blocked_by" in unmet:
+        return "blocked"
+    if "requires" in unmet:
+        return "waiting"
+    return "-"
+
+
+def render(brief: dict[str, Any], show_all: bool) -> str:
+    root = brief.get("root")
+    goals = sorted(brief.get("goals", []), key=lambda g: _number(g["id"]))
+    edges = brief.get("edges", [])
+    blockers = brief.get("blockers", [])
+    progress = brief.get("progress", {})
+    status = {g["id"]: g["status"] for g in goals}
+    ready = {g["id"] for g in brief.get("ready", [])}
+
+    lines = []
+    if root is None:
+        lines.append("ROOT (none)")
+    else:
+        lines.append(
+            f"ROOT {root['id']} [{root['status']}] {root['priority']}  {_clean(root['title'])}"
+        )
+    verified = progress.get("verified", 0)
+    active = progress.get("open", 0) + verified
+    lines.append(
+        f"     mini {verified}/{active} verified, {progress.get('cancelled', 0)} cancelled"
+        f" | root_verifiable: {'yes' if brief.get('root_verifiable') else 'no'}"
+        f" | blockers: {len(blockers)}"
+    )
+    lines.append("")
+
+    rows = [
+        (
+            g["id"],
+            g["status"],
+            _state(g, status, edges, ready),
+            g["priority"],
+            str(sum(1 for b in blockers if b.get("goal_id") == g["id"])),
+            _clean(g["title"]),
+        )
+        for g in goals
+        if g["kind"] == "mini" and (show_all or g["status"] != "cancelled")
+    ]
+    if not rows:
+        lines.append("(no mini goals)")
+        return "\n".join(lines) + "\n"
+    # TITLE は最後の列なので幅を揃えない（全角文字の表示幅を数えずに済む）
+    widths = [max(len(r[i]) for r in [COLUMNS, *rows]) for i in range(len(COLUMNS) - 1)]
+    for row in [COLUMNS, *rows]:
+        cells = [cell.ljust(width) for cell, width in zip(row, widths)]
+        lines.append("  ".join([*cells, row[-1]]))
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Goal Graph の Root と Mini Goal の状態を表で出す")
+    parser.add_argument("--all", action="store_true", help="cancelled の Mini Goal も行に出す")
+    args = parser.parse_args()
+
+    proc = subprocess.run([str(GG), "brief"], capture_output=True, text=True)
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write(
+            f"gg-view: gg brief の出力を JSON として読めない（exit {proc.returncode}）\n"
+        )
+        return proc.returncode or 1
+    if proc.returncode != 0 or "error" in data:
+        sys.stderr.write(f"gg-view: {data.get('error', 'UNKNOWN')}: {data.get('message', '')}\n")
+        return proc.returncode or 1
+    sys.stdout.write(render(data, args.all))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

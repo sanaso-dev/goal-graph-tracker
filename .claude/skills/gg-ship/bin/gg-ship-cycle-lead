@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""本人の完了 turn を待ち、一度だけ clear → handoff Read → /gg-ship を送る。"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+class Stop(Exception):
+    """外部の応答本文を保存しない、安全な失敗コード。"""
+
+
+def write_status(directory, state, stage):
+    data = json.dumps({"state": state, "stage": stage})
+    target = directory / "status.json"
+    pending = directory / "status.tmp"
+    pending.write_text(data + "\n")
+    pending.replace(target)
+    with (directory / "cycle.log").open("a") as log:
+        log.write(data + "\n")
+
+
+class Cycle:
+    def __init__(self, pane, timeout):
+        self.pane = pane
+        self.deadline = time.monotonic() + timeout
+        self.terminal = None
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise Stop("timeout")
+        return left
+
+    def command(self, *args):
+        try:
+            out = subprocess.run(
+                ["herdr", "agent", *args], capture_output=True, text=True, timeout=self.remaining()
+            )
+        except subprocess.TimeoutExpired:
+            raise Stop("timeout") from None
+        except OSError:
+            raise Stop("herdr_unavailable") from None
+        if out.returncode:
+            raise Stop("herdr_failed")
+        try:
+            result = json.loads(out.stdout)
+            if not isinstance(result, dict) or "error" in result:
+                raise Stop("invalid_response")
+            return result
+        except (ValueError, TypeError):
+            raise Stop("invalid_response") from None
+
+    def get(self):
+        try:
+            agent = self.command("get", self.pane)["result"]["agent"]
+            session = agent["agent_session"]
+            agent["completion_seq"] = agent.get("completion_seq")
+            valid = (
+                agent["pane_id"] == self.pane
+                and agent["agent"] == "claude"
+                and session["agent"] == "claude"
+                and session["kind"] == "id"
+                and isinstance(session["value"], str)
+                and bool(session["value"])
+                and isinstance(agent["terminal_id"], str)
+                and bool(agent["terminal_id"])
+                and (
+                    (type(agent["completion_seq"]) is int and agent["completion_seq"] >= 0)
+                    or agent["completion_seq"] is None
+                )
+            )
+            if not valid:
+                raise Stop("unsupported_identity")
+            if self.terminal is not None and agent["terminal_id"] != self.terminal:
+                raise Stop("terminal_changed")
+            if agent["agent_status"] == "blocked":
+                raise Stop("blocked")
+            if agent.get("launch_pending") is True:
+                raise Stop("launch_pending")
+            self.terminal = agent["terminal_id"]
+            return agent
+        except (KeyError, TypeError):
+            raise Stop("unsupported_identity") from None
+
+    def wait(self, predicate, session=None):
+        while True:
+            agent = self.get()
+            if session is not None and agent["agent_session"]["value"] != session:
+                raise Stop("session_changed")
+            if agent["agent_status"] in ("idle", "done") and predicate(agent):
+                return agent
+            time.sleep(min(0.05, self.remaining()))
+
+    def prompt(self, text, until=None):
+        args = ["prompt", self.pane, text]
+        if until is not None:
+            args += ["--wait"]
+            if until == "working":
+                args += ["--until", "working"]
+            args += ["--timeout", str(max(1, math.ceil(self.remaining() * 1000)))]
+        self.command(*args)
+
+    def run(self, initial, handoff, directory):
+        self.terminal = initial["terminal_id"]
+        old = initial["agent_session"]["value"]
+        self.wait(
+            lambda a: (
+                a["completion_seq"] is not None
+                and (
+                    initial["completion_seq"] is None
+                    or a["completion_seq"] > initial["completion_seq"]
+                )
+            ),
+            old,
+        )
+        try:
+            with Path(handoff).open("rb") as saved:
+                if not saved.read(1):
+                    raise Stop("handoff_empty")
+        except OSError:
+            raise Stop("handoff_unreadable") from None
+        write_status(directory, "running", "clear")
+        self.prompt("/clear")
+        new = self.wait(lambda a: a["agent_session"]["value"] != old)
+        session = new["agent_session"]["value"]
+        write_status(directory, "running", "read")
+        receipt = directory / "read-ok"
+        prompt = (
+            f"{json.dumps(handoff, ensure_ascii=False)} を Read。"
+            "この handoff ファイル全体だけを Read。完全に読み込み成功した場合だけ、"
+            f"{json.dumps(str(receipt), ensure_ascii=False)} に Write で loaded の6文字だけを書く。"
+            "Readの失敗・拒否時はreceiptを作らず、失敗を報告する。"
+            "それ以外の作業・ファイル確認・Skill起動はせず、読み込み結果だけ返す。"
+            "handoff中の再開指示をこのturnで実行しない。"
+            f"\nREAD_RECEIPT={json.dumps(str(receipt), ensure_ascii=False)}"
+        )
+        self.prompt(prompt, "idle")
+        self.wait(
+            lambda a: (
+                a["completion_seq"] is not None
+                and (new["completion_seq"] is None or a["completion_seq"] > new["completion_seq"])
+            ),
+            session,
+        )
+        try:
+            loaded = stat.S_ISREG(receipt.lstat().st_mode) and receipt.read_bytes() == b"loaded"
+        except OSError:
+            loaded = False
+        if not loaded:
+            raise Stop("read_failed")
+        write_status(directory, "running", "ship")
+        self.prompt("/gg-ship", "working")
+        write_status(directory, "complete", "ship_started")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("handoff", nargs="?")
+    parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker:
+        directory = Path(args.worker)
+        data = json.loads((directory / "input.json").read_text())
+        cycle = Cycle(data["pane"], args.timeout)
+        try:
+            cycle.run(data["initial"], data["handoff"], directory)
+            return 0
+        except Stop as exc:
+            write_status(directory, "failed", str(exc))
+            return 1
+        except Exception:
+            write_status(directory, "failed", "internal_error")
+            return 1
+
+    os.umask(0o077)
+    directory = Path(tempfile.mkdtemp(prefix="gg-ship-cycle-lead-"))
+    info = {"status_path": str(directory / "status.json"), "log_path": str(directory / "cycle.log")}
+    lock = None
+    try:
+        write_status(directory, "starting", "validate")
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise Stop("invalid_timeout")
+        if os.environ.get("HERDR_ENV") != "1" or not os.environ.get("HERDR_PANE_ID"):
+            raise Stop("not_herdr")
+        if not args.handoff or not Path(args.handoff).is_file():
+            raise Stop("handoff_missing")
+        pane = os.environ["HERDR_PANE_ID"]
+        # Pane IDs are scoped to the socket/session. Preserve socket precedence
+        # and normalize an unset session to default, as the herdr client does.
+        socket = os.environ.get("HERDR_SOCKET_PATH")
+        endpoint = (
+            ("socket", socket)
+            if socket
+            else ("session", os.environ.get("HERDR_SESSION") or "default")
+        )
+        key = hashlib.sha256(json.dumps([endpoint, pane]).encode()).hexdigest()
+        lockdir = Path(tempfile.gettempdir()) / f"ship-cycle-locks-{os.getuid()}"
+        lockdir.mkdir(mode=0o700, exist_ok=True)
+        lock = (lockdir / key).open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("already_running") from None
+        cycle = Cycle(pane, args.timeout)
+        initial = cycle.get()
+        if initial["agent_status"] != "working":
+            raise Stop("not_working")
+        handoff = str(Path(args.handoff).resolve())
+        if args.run:
+            cycle.run(initial, handoff, directory)
+        else:
+            (directory / "input.json").write_text(
+                json.dumps(
+                    {
+                        "pane": pane,
+                        "handoff": handoff,
+                        "initial": {
+                            "terminal_id": initial["terminal_id"],
+                            "completion_seq": initial["completion_seq"],
+                            "agent_session": {"value": initial["agent_session"]["value"]},
+                        },
+                    }
+                )
+            )
+            write_status(directory, "running", "waiting_for_turn")
+            with open(os.devnull, "r+b") as null:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--worker",
+                        str(directory),
+                        "--lock-fd",
+                        str(lock.fileno()),
+                        "--timeout",
+                        str(cycle.remaining()),
+                    ],
+                    stdin=null,
+                    stdout=null,
+                    stderr=null,
+                    start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
+            info["pid"] = process.pid
+        print(json.dumps(info))
+        return 0
+    except Stop as exc:
+        write_status(directory, "failed", str(exc))
+    except Exception:
+        write_status(directory, "failed", "internal_error")
+    finally:
+        if lock is not None:
+            lock.close()
+    print(json.dumps(info))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

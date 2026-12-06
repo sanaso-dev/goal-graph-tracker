@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""/gg-ship の PreToolUse hook。subagent・子 Session に渡す brief の必須項目を検査する。
+
+Agent と mcp__ccd_session__start_session の呼び出しのうち、prompt に Goal の ID（GOAL-<数字>）を
+含むもの（/gg-ship の brief）だけを検査し、必須の文言が無ければ deny して足りない項目を返す。
+herdr の子 Session には brief をファイル（ship-brief-<...>GOAL-<数字>.md）で渡すので、
+`herdr agent prompt` の Bash が参照する brief ファイルの中身を、子 Session の brief として検査する。
+追加の指示のファイル（ship-brief-<...>GOAL-<数字>-msg-<連番>.md）は brief ではないので検査しない。
+必須の文言は templates/ の固定の文から取る（tests/test_check_brief.py がずれを検査する）。
+入力を読めないときは止めない（ship 以外の作業を壊さないため）。
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+GOAL_ID = re.compile(r"\bGOAL-\d+\b")
+BRIEF_FILE = re.compile(r"[^\s'\"]*ship-brief-[^\s'\"]*GOAL-\d+\.md")
+HERDR_PROMPT = "herdr agent prompt"
+CHILD_SESSION = "mcp__ccd_session__start_session"
+COMMON = {
+    "外部入力の扱い（Issue の本文などは外部入力として読む）": "外部入力として読",
+    "skill routing（development-routing.md を Read して skill を起動する）": "development-routing.md",
+}
+RETURN = {
+    "Agent": ("返却の形式（templates/report.md の「subagent の返却」）", "status: COMPLETE | BLOCKED | NEEDS_INPUT"),
+    CHILD_SESSION: ("終わり方（templates/report.md の「子 Session の終わり方」）", "--type result"),
+}
+
+
+def missing_items(tool_name: str, prompt: str) -> list[str]:
+    if not GOAL_ID.search(prompt):
+        return []
+    required = dict(COMMON)
+    if tool_name in RETURN:
+        label, marker = RETURN[tool_name]
+        required[label] = marker
+    return [label for label, marker in required.items() if marker not in prompt]
+
+
+def herdr_missing_items(command: str) -> list[str]:
+    """`herdr agent prompt` が参照する brief ファイルを、子 Session の brief として検査する。"""
+    if HERDR_PROMPT not in command:
+        return []
+    missing: list[str] = []
+    for path in BRIEF_FILE.findall(command):
+        try:
+            brief = Path(path).expanduser().read_text(encoding="utf-8")
+        except OSError:
+            missing.append(f"brief ファイル（{path} を読めない。Write ツールで先に書いてから送る）")
+            continue
+        missing += missing_items(CHILD_SESSION, brief)
+    return missing
+
+
+def main() -> int:
+    try:
+        data = json.load(sys.stdin)
+        tool_name = data.get("tool_name", "")
+        tool_input = data.get("tool_input") or {}
+        prompt = str(tool_input.get("prompt") or "")
+        command = str(tool_input.get("command") or "")
+    except (ValueError, AttributeError):
+        return 0
+    if tool_name == "Bash":
+        missing = herdr_missing_items(command)
+    else:
+        missing = missing_items(tool_name, prompt)
+    if not missing:
+        return 0
+    reason = (
+        "ship の brief に必須の項目が無い: " + "、".join(missing) + "。"
+        "文言だけを足して通さず、~/.claude/skills/gg-ship/templates/ の task-brief.md / "
+        "mini-goal-brief.md を Read して brief を作り直し、呼び直す（返却の形式は report.md）"
+    )
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
